@@ -1,47 +1,68 @@
 use anyhow::Result;
 use reqwest::Client;
 use scraper::{Html, Selector};
-use serde::{Serialize, Deserialize}; // 직렬화 도구
+use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
-use tokio::fs::OpenOptions;
-use tokio::io::AsyncWriteExt; // 비동기 파일 쓰기
+use tokio::fs::{self, OpenOptions};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
 use url::Url;
 
-// robots.rs 모듈 사용
 mod robots;
 use robots::RobotsService;
 
 const MAX_CONCURRENT_REQUESTS: usize = 20;
-const MAX_PAGES_TO_CRAWL: usize = 50;
+const MAX_PAGES_TO_CRAWL: usize = 100;
 const USER_AGENT: &str = "RustyCrawler/1.0";
-const OUTPUT_FILE: &str = "crawled_data.jsonl"; // 저장할 파일명
+const OUTPUT_FILE: &str = "crawled_data.jsonl"; // 수집 데이터
+const STATE_FILE: &str = "crawler_state.json";    // 상태 저장 파일 (체크포인트)
+const SAVE_INTERVAL: usize = 10;                  // 10개 수집할 때마다 자동 저장
 
-// 🔥 [1] 저장할 데이터 구조체 정의 (Serialize 필수)
+// 🔥 [1] 상태 저장을 위한 구조체 (Serialize/Deserialize 필수)
+#[derive(Serialize, Deserialize, Debug)]
+struct CrawlerState {
+    visited: HashSet<String>,
+    queue: VecDeque<String>,
+    pages_crawled: usize,
+}
+
 #[derive(Debug, Serialize, Clone)]
 struct PageData {
     url: String,
     title: String,
     description: String,
-    found_links_count: usize,
 }
 
-// 스레드 간 통신 메시지
 #[derive(Debug)]
 struct CrawlResult {
     original_url: String,
     found_links: Vec<String>,
-    data: Option<PageData>, // 실패하면 None일 수 있음
+    data: Option<PageData>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // 파일 초기화 (기존 파일이 있으면 비움)
-    tokio::fs::write(OUTPUT_FILE, "").await?;
+    // 1. 상태 복구 시도 (이어하기)
+    let (mut visited, mut queue, mut pages_crawled) = match load_state().await {
+        Ok(state) => {
+            println!("🔄 저장된 상태를 불러왔습니다. (진행률: {})", state.pages_crawled);
+            (state.visited, state.queue, state.pages_crawled)
+        }
+        Err(_) => {
+            println!("🚀 새로운 크롤링을 시작합니다.");
+            // 초기화
+            let start_url = "https://www.rust-lang.org";
+            let mut v = HashSet::new();
+            let mut q = VecDeque::new();
 
-    let start_url = "https://www.rust-lang.org";
-    let mut visited = HashSet::new();
-    let mut queue = VecDeque::new();
+            // 데이터 파일 초기화 (새로 시작할 때만)
+            fs::write(OUTPUT_FILE, "").await?;
+
+            v.insert(start_url.to_string());
+            q.push_back(start_url.to_string());
+            (v, q, 0)
+        }
+    };
 
     let client = Client::builder()
         .user_agent(USER_AGENT)
@@ -51,31 +72,28 @@ async fn main() -> Result<()> {
     let robots_service = RobotsService::new(client.clone(), USER_AGENT.to_string());
     let (tx, mut rx) = mpsc::channel::<CrawlResult>(32);
 
-    queue.push_back(start_url.to_string());
-    visited.insert(start_url.to_string());
-
-    let mut active_tasks = 0;
-    let mut pages_crawled = 0;
-
-    println!("🚀 데이터 수집 크롤러 시작: {}", start_url);
-
-    // 파일 핸들 열기 (Append 모드)
+    // 데이터 저장용 파일 핸들 (Append 모드)
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(OUTPUT_FILE)
         .await?;
 
+    let mut active_tasks = 0;
+
+    println!("▶ 크롤러 가동! (목표: {} 페이지)", MAX_PAGES_TO_CRAWL);
+
+    // --- Main Loop ---
     loop {
+        // [A] 작업 할당 (Spawn)
         while !queue.is_empty()
             && active_tasks < MAX_CONCURRENT_REQUESTS
             && (pages_crawled + active_tasks) < MAX_PAGES_TO_CRAWL
         {
             let url = queue.pop_front().unwrap();
 
-            // Robots.txt 검사
+            // Robots.txt 체크
             if !robots_service.is_allowed(&url).await {
-                // println!("⛔ Disallowed: {}", url); // 너무 시끄러우면 주석 처리
                 continue;
             }
 
@@ -84,14 +102,11 @@ async fn main() -> Result<()> {
             active_tasks += 1;
 
             tokio::spawn(async move {
-                // 🔥 [2] fetch_links 대신 process_page 호출
                 let result = process_page(&client_clone, &url).await;
-
                 let (links, data) = match result {
                     Ok((l, d)) => (l, Some(d)),
                     Err(_) => (Vec::new(), None),
                 };
-
                 let _ = tx_clone.send(CrawlResult {
                     original_url: url,
                     found_links: links,
@@ -100,81 +115,107 @@ async fn main() -> Result<()> {
             });
         }
 
-        if active_tasks == 0 {
-            println!("🛑 모든 작업 완료.");
+        // [B] 종료 조건
+        if active_tasks == 0 && queue.is_empty() {
+            println!("🛑 더 이상 할 작업이 없습니다.");
+            // 작업이 다 끝났으니 상태 파일 삭제 (선택 사항)
+            let _ = fs::remove_file(STATE_FILE).await;
             break;
         }
 
-        if let Some(result) = rx.recv().await {
-            active_tasks -= 1;
+        // 목표 달성 시 종료
+        if active_tasks == 0 && pages_crawled >= MAX_PAGES_TO_CRAWL {
+            println!("🎉 목표 페이지 수 달성!");
+            let _ = fs::remove_file(STATE_FILE).await;
+            break;
+        }
 
-            // 데이터 수집 성공 시에만 카운트 증가 및 저장
-            if let Some(data) = result.data {
-                pages_crawled += 1;
-                println!("✅ [{}/{}] Saved: {} ({})",
-                         pages_crawled, MAX_PAGES_TO_CRAWL, data.title, data.url);
+        // 🔥 [C] 비동기 선택 (결과 수신 vs Ctrl+C 감지)
+        tokio::select! {
+            // 1. 크롤링 결과 수신
+            Some(result) = rx.recv() => {
+                active_tasks -= 1;
 
-                // 🔥 [3] 파일에 JSON 포맷으로 저장 (Main Thread가 담당)
-                // serde_json으로 구조체를 JSON 문자열로 변환
-                if let Ok(json_line) = serde_json::to_string(&data) {
-                    // 파일 쓰기 (비동기) + 줄바꿈
-                    if let Err(e) = file.write_all(format!("{}\n", json_line).as_bytes()).await {
-                        eprintln!("❌ 파일 저장 실패: {}", e);
+                if let Some(data) = result.data {
+                    pages_crawled += 1;
+                    println!("✅ [{}/{}] Saved: {}", pages_crawled, MAX_PAGES_TO_CRAWL, data.title);
+
+                    // JSONL 저장
+                    if let Ok(json) = serde_json::to_string(&data) {
+                        let _ = file.write_all(format!("{}\n", json).as_bytes()).await;
                     }
-                }
 
-                if pages_crawled >= MAX_PAGES_TO_CRAWL { continue; }
+                    // 주기적 상태 저장 (Checkpoint)
+                    if pages_crawled % SAVE_INTERVAL == 0 {
+                        save_state(&visited, &queue, pages_crawled).await;
+                    }
 
-                // 링크 처리 (BFS)
-                let base_url = match Url::parse(&result.original_url) {
-                    Ok(u) => u,
-                    Err(_) => continue,
-                };
-
-                for link in result.found_links {
-                    if let Ok(abs_url) = base_url.join(&link) {
-                        let url_string = abs_url.to_string();
-                        // 도메인 제한 + 중복 방지
-                        if abs_url.domain() == base_url.domain() && !visited.contains(&url_string) {
-                            visited.insert(url_string.clone());
-                            queue.push_back(url_string);
+                    // 링크 추가 로직
+                    if pages_crawled < MAX_PAGES_TO_CRAWL {
+                        if let Ok(base) = Url::parse(&result.original_url) {
+                            for link in result.found_links {
+                                if let Ok(abs) = base.join(&link) {
+                                    let s = abs.to_string();
+                                    if abs.domain() == base.domain() && !visited.contains(&s) {
+                                        visited.insert(s.clone());
+                                        queue.push_back(s);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+
+            // 2. Ctrl+C 시그널 감지 (Graceful Shutdown)
+            _ = tokio::signal::ctrl_c() => {
+                println!("\n⚠️  종료 신호 감지! 현재 상태를 저장하고 종료합니다...");
+                save_state(&visited, &queue, pages_crawled).await;
+                println!("💾 상태 저장 완료. 안녕히 가세요!");
+                break;
+            }
         }
     }
-    println!("🎉 크롤링 종료! 결과 파일: {}", OUTPUT_FILE);
+
     Ok(())
 }
 
-// 페이지를 다운로드하고, 데이터(Title, Desc)와 링크를 추출하는 함수
+// 🔥 상태 저장 함수
+async fn save_state(visited: &HashSet<String>, queue: &VecDeque<String>, count: usize) {
+    let state = CrawlerState {
+        visited: visited.clone(),
+        queue: queue.clone(),
+        pages_crawled: count,
+    };
+    // serde_json으로 파일에 씀
+    if let Ok(json) = serde_json::to_string(&state) {
+        let _ = fs::write(STATE_FILE, json).await;
+        // println!("(Checkpoint Saved)");
+    }
+}
+
+// 🔥 상태 로드 함수
+async fn load_state() -> Result<CrawlerState> {
+    let content = fs::read_to_string(STATE_FILE).await?;
+    let state: CrawlerState = serde_json::from_str(&content)?;
+    Ok(state)
+}
+
 async fn process_page(client: &Client, url: &str) -> Result<(Vec<String>, PageData)> {
+    // 이전 단계와 동일한 로직
     let res = client.get(url).send().await?;
     let html = res.text().await?;
     let document = Html::parse_document(&html);
 
-    // 1. Title 추출
-    let title_selector = Selector::parse("title").unwrap();
-    let title = document
-        .select(&title_selector)
-        .next()
-        .map(|element| element.text().collect::<String>())
-        .unwrap_or_else(|| "No Title".to_string());
+    let title = document.select(&Selector::parse("title").unwrap()).next()
+        .map(|e| e.text().collect::<String>()).unwrap_or("No Title".into());
 
-    // 2. Meta Description 추출
-    let meta_selector = Selector::parse("meta[name='description']").unwrap();
-    let description = document
-        .select(&meta_selector)
-        .next()
-        .and_then(|element| element.value().attr("content"))
-        .unwrap_or("")
-        .to_string();
+    let description = document.select(&Selector::parse("meta[name='description']").unwrap()).next()
+        .and_then(|e| e.value().attr("content")).unwrap_or("").to_string();
 
-    // 3. 링크 추출
-    let link_selector = Selector::parse("a").unwrap();
     let mut links = Vec::new();
-    for element in document.select(&link_selector) {
+    let selector = Selector::parse("a").unwrap();
+    for element in document.select(&selector) {
         if let Some(href) = element.value().attr("href") {
             if !href.is_empty() && !href.starts_with('#') {
                 links.push(href.to_string());
@@ -182,13 +223,5 @@ async fn process_page(client: &Client, url: &str) -> Result<(Vec<String>, PageDa
         }
     }
 
-    // 4. 데이터 구조체 생성
-    let page_data = PageData {
-        url: url.to_string(),
-        title: title.trim().to_string(), // 앞뒤 공백 제거
-        description,
-        found_links_count: links.len(),
-    };
-
-    Ok((links, page_data))
+    Ok((links, PageData { url: url.to_string(), title: title.trim().to_string(), description }))
 }
