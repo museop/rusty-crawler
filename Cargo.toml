@@ -1,0 +1,18 @@
+[package]
+name = "crawler"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# 비동기 런타임 (full 기능을 켜서 멀티스레드 스케줄러 사용)
+tokio = { version = "1", features = ["full"] }
+# HTTP 클라이언트
+reqwest = { version = "0.11", features = ["json"] }
+# HTML 파싱
+scraper = "0.18"
+# URL 처리
+url = "2.5"
+# 에러 처리를 편하게 하기 위해 (선택사항)
+anyhow = "1.0"
+# robots.txt 파서
+robotstxt = "0.3"
